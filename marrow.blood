@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Farm 3x3 by Raixu27 (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "farm3x3"
+    name: "Farm 3x3 (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Break a crop with a hoe to harvest the ripe crops around it. A hoe in the off hand replants them. Unofficial Marrow port of Farm 3x3."
+    side: .Server
+    sdk: "^0.3.19"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Raixu27 (upstream)"]
+    icon: "assets/farm3x3/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-farm3x3"
+    homepage: "https://github.com/G9Pedro/marrow-farm3x3"
+    issues: "https://github.com/G9Pedro/marrow-farm3x3/issues"
+    namespaces: ["farm3x3"]
+    caps: [.WorldRead, .WorldWrite]
+    hooks: [.BlockBreak, .BlockBreakCommitted, .Shutdown]
+    deps: []
+}

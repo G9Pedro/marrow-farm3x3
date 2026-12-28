@@ -1,0 +1,154 @@
+namespace farm3x3
+
+// Breaking a crop with a hoe harvests the ripe crops around it. The extra crops are broken as the
+// player, so the tool, other mods and protected land count for each of them.
+
+priv const OFFHAND_SLOT: u16 = 40u16
+
+/// A neighbour that a harvest with a hoe in the off hand has queued: its drops and replanting are ours.
+@derive(Copy, Eq)
+pub struct Spot {
+    /// The harvesting player.
+    pub player: u32
+    /// Dimension of the crop.
+    pub dim: i32
+    /// Block x.
+    pub x: i32
+    /// Block y.
+    pub y: i32
+    /// Block z.
+    pub z: i32
+}
+
+/// Server state: the queued neighbours that still wait for their break.
+pub struct Farm {
+    /// Neighbours to drop with the off-hand hoe and to replant.
+    pub replant: Vec<Spot>
+}
+
+priv fn Farm.new() -> Farm {
+    Farm { replant: Vec.new<Spot>() }
+}
+
+priv fn tagged(tag: str, hash: u64) -> bool needs { marrow.Data } {
+    hash != 0u64 && marrow.Data.tag_has(marrow.channel_hash(tag), resource.key_from_bits(hash))
+}
+
+/// The age at which the block is ripe, or `.None` when it is not a crop of this mod.
+priv fn ripe_age(block: u64) -> Option<str> needs { marrow.Data } {
+    if tagged("farm3x3:age_7_crops", block) {
+        .Some("7")
+    } else if tagged("farm3x3:age_3_crops", block) {
+        .Some("3")
+    } else {
+        .None
+    }
+}
+
+priv fn ripe(state: u32, age: str) -> bool needs { marrow.WorldRead } {
+    let out: [u8; 4] = [0u8; 4]
+    let n: i32 = marrow.WorldRead.block_state_prop(state, "age", mut out)
+    n == 1i32 && age.len() == 1u64 && out[0u64] == age.byte(0u64)
+}
+
+priv fn replant(ev: marrow.BlockBreakCommittedEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z) != 0u32 {
+        return
+    }
+    if marrow.WorldRead.block_state_with(ev.state_id, "age", "0") is .Some(young) {
+        marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, young)
+    }
+}
+
+priv fn forget(mut farm: Farm, player: u32) {
+    let i: u64 = 0u64
+    while i < farm.replant.len() {
+        if farm.replant[i].player == player {
+            farm.replant[i] = farm.replant[farm.replant.len() - 1u64]
+            let _: Spot = farm.replant.pop() catch { std.NotFound { .. } => return }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn index_of(farm: Farm, spot: Spot) -> Option<u64> {
+    for i in 0u64..farm.replant.len() {
+        if farm.replant[i] == spot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Queues the ripe crops of the 3x3 around the broken one.
+priv fn harvest(mut farm: Farm, ev: marrow.BlockBreakCommittedEvent, keep: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    forget(mut farm, ev.player_id)
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            if dx == 0i32 && dz == 0i32 {
+                continue
+            }
+            let x: i32 = ev.x + dx
+            let z: i32 = ev.z + dz
+            let state: u32 = marrow.WorldRead.get_block(ev.dim, x, ev.y, z)
+            let .Some(meta) = marrow.WorldRead.block_meta(state) else { continue }
+            let .Some(age) = ripe_age(meta.block_hash) else { continue }
+            // A queued break does not know spawn protection or claims on the clicked area.
+            if ripe(state, age) && marrow.WorldRead.player_may_interact(ev.player_id, ev.dim, x, ev.y, z) && marrow.WorldWrite.player_break_block_later(ev.player_id, ev.dim, x, ev.y, z) && keep {
+                farm.replant.push(Spot { player: ev.player_id, dim: ev.dim, x: x, y: ev.y, z: z })
+            }
+        }
+    }
+}
+
+/// A queued neighbour of an off-hand harvest drops with the off-hand hoe, not with the main hand.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & marrow.EV_FLAG_QUEUED) == 0u32 || ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = marrow.state_claim_server<Farm>(Farm.new) else { return }
+    defer marrow.state_release<Farm>(move lease)
+    if index_of(lease.value, Spot { player: ev.player_id, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }) is .Some(_) {
+        marrow.Core.suppress_vanilla_drops()
+    }
+}
+
+/// A crop is gone: harvest around a player's own break, or finish a queued neighbour.
+pub fn on_block_break_committed(ev: marrow.BlockBreakCommittedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let by_player: bool = (ev.flags & marrow.BLOCK_BREAK_COMMITTED_FLAG_PLAYER) != 0u32
+    if !by_player || (ev.flags & marrow.BLOCK_BREAK_COMMITTED_FLAG_CREATIVE) != 0u32 {
+        return
+    }
+    let .Some(age) = ripe_age(ev.block_hash) else { return }
+    if (ev.flags & marrow.BLOCK_BREAK_COMMITTED_FLAG_QUEUED) != 0u32 {
+        let .Some(lease) = marrow.state_claim_server<Farm>(Farm.new) else { return }
+        defer marrow.state_release<Farm>(move lease)
+        if index_of(lease.value, Spot { player: ev.player_id, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }) is .Some(i) {
+            lease.value.replant[i] = lease.value.replant[lease.value.replant.len() - 1u64]
+            let _: Spot = lease.value.replant.pop() catch { std.NotFound { .. } => return }
+            let _: bool = marrow.WorldWrite.drop_block_loot(ev.dim, ev.x, ev.y, ev.z, ev.state_id, ev.player_id, marrow.TOOL_SLOT_OFFHAND, 0u64, 0u32, 0u32)
+            replant(ev)
+        }
+        return
+    }
+    if marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) && (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 {
+        return
+    }
+    let off: bool = tagged("minecraft:hoes", marrow.WorldRead.player_slot_get(ev.player_id, OFFHAND_SLOT).key.bits)
+    if !off && !tagged("minecraft:hoes", ev.held_item_hash) {
+        return
+    }
+    if off && ripe(ev.state_id, age) {
+        replant(ev)
+    }
+    let .Some(lease) = marrow.state_claim_server<Farm>(Farm.new) else { return }
+    defer marrow.state_release<Farm>(move lease)
+    harvest(mut lease.value, ev, off)
+}
+
+/// Frees the state.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Farm>()
+}

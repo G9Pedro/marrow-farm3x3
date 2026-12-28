@@ -1,0 +1,260 @@
+namespace farm3x3
+
+priv const ME: u32 = 7u32
+priv const Y: i32 = 64i32
+priv const WHEAT: u32 = 100u32
+priv const BEET: u32 = 120u32
+priv const STONE: u32 = 140u32
+
+priv fn h(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+priv fn t_item(name: str) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(h(name)), amount: 1i64, aux_val: 0u64 }
+}
+
+priv fn t_register(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, state: u32, block: str, age: str) {
+    let boxes: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let name: str = if age.is_empty() { block.clone() } else { "$block[age=$age]" }
+    marrow.sim_register_block_state(sim, state, name, false, marrow.BLOCK_KNOWN, 0.0f32, boxes)
+    marrow.sim_set_block_meta(sim, state, .Some(marrow.BlockMeta {
+        block_hash: h(block), block_item_hash: 0u64, clone_item_hash: 0u64
+        fluid_hash: 0u64, fluid_bucket_hash: 0u64, host_state_id: state, light_emission: 0u8, flags: 0u8
+    }))
+}
+
+/// A player holding nothing, with wheat (state `WHEAT + age`) and beetroots (`BEET + age`) known.
+priv fn t_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    for cx in -1i32..=1i32 {
+        for cz in -1i32..=1i32 {
+            marrow.sim_set_chunk_loaded(sim, 0i32, cx, cz, true)
+        }
+    }
+    for age in 0u32..=7u32 {
+        t_register(sim, WHEAT + age, "minecraft:wheat", "$age")
+    }
+    for age in 0u32..=3u32 {
+        t_register(sim, BEET + age, "minecraft:beetroots", "$age")
+    }
+    t_register(sim, STONE, "minecraft:stone", "")
+    marrow.sim_add_tag(sim, h("farm3x3:age_7_crops"), resource.key_from_bits(h("minecraft:wheat")))
+    marrow.sim_add_tag(sim, h("farm3x3:age_3_crops"), resource.key_from_bits(h("minecraft:beetroots")))
+    marrow.sim_add_tag(sim, h("minecraft:hoes"), resource.key_from_bits(h("minecraft:iron_hoe")))
+    let _: ai.EntityId = marrow.sim_add_player(sim, ME, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    t_vitals(sim, 0u32)
+    sim
+}
+
+priv fn t_vitals(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, flags: u32) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.game_mode = marrow.GAME_MODE_SURVIVAL
+    v.flags = flags
+    marrow.sim_set_player_vitals(sim, ME, .Some(v))
+}
+
+priv fn t_hold(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, item: str) {
+    provide { marrow.SimHost(sim) } {
+        let _: bool = marrow.WorldWrite.set_player_slot(ME, slot, t_item(item))
+    }
+}
+
+priv fn t_put(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32, state: u32) {
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, x, Y, z, state)
+    }
+}
+
+priv fn t_block(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32) -> u32 {
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldRead.get_block(0i32, x, Y, z)
+    }
+}
+
+/// A 3x3 field of ripe wheat around (0, 0), and one more ripe wheat outside it.
+priv fn t_field(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    for x in -1i32..=1i32 {
+        for z in -1i32..=1i32 {
+            t_put(sim, x, z, WHEAT + 7u32)
+        }
+    }
+    t_put(sim, 2i32, 0i32, WHEAT + 7u32)
+}
+
+/// The committed break of the block at (x, z), which the game has removed.
+priv fn t_committed(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32, state: u32, held: str, flags: u32) {
+    let block: str = if state >= STONE { "minecraft:stone" } else if state >= BEET { "minecraft:beetroots" } else { "minecraft:wheat" }
+    let ev: marrow.BlockBreakCommittedEvent = marrow.BlockBreakCommittedEvent {
+        dim: 0i32, x: x, y: Y, z: z, player_id: ME, state_id: state, block_hash: h(block)
+        held_item_hash: if held.is_empty() { 0u64 } else { h(held) }
+        held_meta_id: 0u32, flags: marrow.BLOCK_BREAK_COMMITTED_FLAG_PLAYER | flags
+    }
+    marrow.sim_raise_block_break_committed(sim, ev)
+    provide { marrow.SimHost(sim) } {
+        on_block_break_committed(ev)
+    }
+}
+
+/// The player's own break of the block at (x, z).
+priv fn t_break(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32, held: str) {
+    let state: u32 = t_block(sim, x, z)
+    t_put(sim, x, z, 0u32)
+    t_committed(sim, x, z, state, held, 0u32)
+}
+
+/// Runs the queued breaks as the game does: the break hook, then the committed hook. Returns how many there were.
+/// `true` in `drops` for a break whose vanilla drops stay.
+priv fn t_drain(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, held: str) -> (u32, u32) {
+    let before: u64 = marrow.sim_player_broken_blocks(sim).len()
+    let n: u32 = marrow.sim_drain_player_break_blocks(sim)
+    let broken: Vec<marrow.SimPlayerBreakBlock> = marrow.sim_player_broken_blocks(sim)
+    let kept: u32 = 0u32
+    for i in before..broken.len() {
+        let b: marrow.SimPlayerBreakBlock = broken[i]
+        let ctx: marrow.EventContext = marrow.event_context_empty()
+        ctx.hook_id = 21u16
+        ctx.player_id = b.player_id
+        ctx.x = b.x
+        ctx.y = b.y
+        ctx.z = b.z
+        ctx.flags = marrow.EV_FLAG_QUEUED
+        marrow.sim_set_event_context(sim, ctx)
+        marrow.sim_set_vanilla_drops_suppressed(sim, false)
+        provide { marrow.SimHost(sim) } {
+            on_block_break()
+        }
+        if !marrow.sim_vanilla_drops_suppressed(sim) {
+            kept += 1u32
+        }
+        t_committed(sim, b.x, b.z, b.state_id, held, marrow.BLOCK_BREAK_COMMITTED_FLAG_QUEUED)
+    }
+    (n, kept)
+}
+
+priv fn t_loot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<marrow.SimBlockLootDrop> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SimBlockLootDrop>>(sim, |mut st: marrow.SimState| -> Vec<marrow.SimBlockLootDrop> {
+        let out: Vec<marrow.SimBlockLootDrop> = []
+        for d in st.block_ops.loot_drops {
+            out.push(d)
+        }
+        out
+    })
+}
+
+priv fn t_close(move sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(sim) } {
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "a hoe in the main hand harvests the ripe crops of the 3x3, with its own drops and no replanting" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_hold(sim, 0u16, "minecraft:iron_hoe")
+    t_break(sim, 0i32, 0i32, "minecraft:iron_hoe")
+    let (n, kept): (u32, u32) = t_drain(sim, "minecraft:iron_hoe")
+    assert n == 8u32
+    assert kept == 8u32
+    for x in -1i32..=1i32 {
+        for z in -1i32..=1i32 {
+            assert t_block(sim, x, z) == 0u32
+        }
+    }
+    assert t_block(sim, 2i32, 0i32) == WHEAT + 7u32
+    assert t_loot(sim).len() == 0u64
+}
+
+test "a hoe in the off hand drops each neighbour once with that hoe and replants the whole 3x3" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_put(sim, 1i32, 1i32, BEET + 3u32)
+    t_hold(sim, 40u16, "minecraft:iron_hoe")
+    t_break(sim, 0i32, 0i32, "")
+    let (n, kept): (u32, u32) = t_drain(sim, "")
+    assert n == 8u32
+    assert kept == 0u32
+    let drops = t_loot(sim)
+    assert drops.len() == 8u64
+    for d in drops {
+        assert d.tool_slot == marrow.TOOL_SLOT_OFFHAND
+    }
+    assert t_block(sim, 0i32, 0i32) == WHEAT
+    assert t_block(sim, -1i32, 1i32) == WHEAT
+    assert t_block(sim, 1i32, 1i32) == BEET
+    assert t_block(sim, 2i32, 0i32) == WHEAT + 7u32
+}
+
+test "a young crop stays, and breaking a young one harvests around it without replanting it" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_put(sim, 0i32, 0i32, WHEAT + 2u32)
+    t_put(sim, 1i32, 0i32, WHEAT + 6u32)
+    t_put(sim, 0i32, 1i32, BEET + 2u32)
+    t_put(sim, -1i32, 0i32, STONE)
+    t_hold(sim, 40u16, "minecraft:iron_hoe")
+    t_break(sim, 0i32, 0i32, "")
+    let (n, _): (u32, u32) = t_drain(sim, "")
+    assert n == 5u32
+    assert t_block(sim, 0i32, 0i32) == 0u32
+    assert t_block(sim, 1i32, 0i32) == WHEAT + 6u32
+    assert t_block(sim, 0i32, 1i32) == BEET + 2u32
+    assert t_block(sim, -1i32, 0i32) == STONE
+}
+
+test "nothing without a hoe, while sneaking, in creative or for a block that is no crop" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_break(sim, 0i32, 0i32, "minecraft:iron_axe")
+    t_hold(sim, 0u16, "minecraft:iron_hoe")
+    t_vitals(sim, marrow.PLAYER_FLAG_SNEAKING)
+    t_break(sim, 1i32, 0i32, "minecraft:iron_hoe")
+    t_vitals(sim, 0u32)
+    t_committed(sim, 1i32, 1i32, WHEAT + 7u32, "minecraft:iron_hoe", marrow.BLOCK_BREAK_COMMITTED_FLAG_CREATIVE)
+    t_committed(sim, 1i32, 1i32, STONE, "minecraft:iron_hoe", 0u32)
+    assert marrow.sim_drain_player_break_blocks(sim) == 0u32
+}
+
+test "protected crops and crops whose break another mod refuses stay, without extra drops" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_hold(sim, 40u16, "minecraft:iron_hoe")
+    marrow.sim_set_player_may_interact(sim, ME, 0i32, 1i32, Y, 0i32, false)
+    marrow.sim_set_player_break_block_veto(sim, 0i32, -1i32, Y, 0i32, true)
+    t_break(sim, 0i32, 0i32, "")
+    let (n, _): (u32, u32) = t_drain(sim, "")
+    // The protected one is never queued, and the refused one is not counted as broken.
+    assert n == 6u32
+    assert t_block(sim, 1i32, 0i32) == WHEAT + 7u32
+    assert t_block(sim, -1i32, 0i32) == WHEAT + 7u32
+    assert t_loot(sim).len() == 6u64
+}
+
+test "a queued break of another mod starts no harvest and keeps its drops" {
+    let sim = t_sim()
+    defer t_close(move sim)
+    t_field(sim)
+    t_hold(sim, 40u16, "minecraft:iron_hoe")
+    let ctx: marrow.EventContext = marrow.event_context_empty()
+    ctx.hook_id = 21u16
+    ctx.player_id = ME
+    ctx.y = Y
+    ctx.flags = marrow.EV_FLAG_QUEUED
+    marrow.sim_set_event_context(sim, ctx)
+    provide { marrow.SimHost(sim) } {
+        on_block_break()
+    }
+    assert !marrow.sim_vanilla_drops_suppressed(sim)
+    t_put(sim, 0i32, 0i32, 0u32)
+    t_committed(sim, 0i32, 0i32, WHEAT + 7u32, "", marrow.BLOCK_BREAK_COMMITTED_FLAG_QUEUED)
+    assert marrow.sim_drain_player_break_blocks(sim) == 0u32
+    assert t_block(sim, 0i32, 0i32) == 0u32
+}
